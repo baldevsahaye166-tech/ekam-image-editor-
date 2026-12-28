@@ -1,0 +1,430 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'debug (standard) or universal (larger, all ABIs + unshrunk)'
+        required: false
+        default: 'debug'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug
+
+      - name: Build Universal / Larger APK (optional)
+        if: github.event.inputs.build_type == 'universal'
+        run: ./gradlew assembleRelease -PincludeAllAbis=true
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: EshuStudio-APKs
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/release/*.apk
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val includeAllAbis = (project.findProperty("includeAllAbis") as? String)?.toBoolean() ?: false
+
+android {
+    namespace = "com.eshu.studio"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "com.eshu.studio"
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 4
+        versionName = "4.0.0"
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = !includeAllAbis
+            isShrinkResources = !includeAllAbis
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    androidResources {
+        noCompress += listOf("png", "jpg", "webp")
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.activity:activity-compose:1.10.0")
+    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("io.coil-kt:coil-compose:2.7.0")
+}
+package com.eshu.studio
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Bundle
+import android.provider.MediaStore
+import android.util.Base64
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.TimeUnit
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    StudioEditorScreen()
+                }
+            }
+        }
+    }
+}
+
+private data class EditPreset(val label: String, val instruction: String)
+
+private val PRESETS = listOf(
+    EditPreset(
+        "Auto Enhance",
+        "Auto-balance exposure, contrast, white balance, and micro-detail while preserving exact identity and natural skin texture."
+    ),
+    EditPreset(
+        "Studio Portrait",
+        "Convert lighting to soft directional 85mm studio key light with subtle rim separation, clean background depth, and natural colors."
+    ),
+    EditPreset(
+        "Restore Photo",
+        "Remove scratches, dust, haze, and compression artifacts; restore sharp facial features and realistic color grading."
+    ),
+    EditPreset(
+        "Cinematic Grade",
+        "Apply filmic color grading with rich shadows, balanced highlights, and subtle grain without over-smoothing."
+    )
+)
+
+@Composable
+fun StudioEditorScreen() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var apiKey by remember { mutableStateOf("") }
+    var prompt by remember { mutableStateOf("") }
+    var quality by remember { mutableStateOf("high") }
+    var size by remember { mutableStateOf("1024x1024") }
+    var autoExpandPrompt by remember { mutableStateOf(true) }
+
+    var sourceBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var resultBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var showBefore by remember { mutableStateOf(false) }
+    var isLoading by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                sourceBitmap = BitmapFactory.decodeStream(stream)
+                resultBitmap = null
+                showBefore = false
+                status = "Loaded source image."
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("Eshu AI Studio", style = MaterialTheme.typography.headlineSmall)
+
+        OutlinedTextField(
+            value = apiKey,
+            onValueChange = { apiKey = it },
+            label = { Text("OpenAI API Key (sk-...)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(onClick = { picker.launch("image/*") }, modifier = Modifier.weight(1f)) {
+                Text(if (sourceBitmap == null) "Pick Image" else "Replace Image")
+            }
+            if (resultBitmap != null) {
+                OutlinedButton(
+                    onClick = {
+                        sourceBitmap = resultBitmap
+                        resultBitmap = null
+                        showBefore = false
+                        status = "Promoted edited image to next input."
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Chain Edit")
+                }
+            }
+        }
+
+        // Auto-edit presets
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PRESETS.forEach { preset ->
+                FilterChip(
+                    selected = prompt == preset.instruction,
+                    onClick = { prompt = preset.instruction },
+                    label = { Text(preset.label) }
+                )
+            }
+        }
+
+        OutlinedTextField(
+            value = prompt,
+            onValueChange = { prompt = it },
+            label = { Text("Describe edit (or pick a preset above)") },
+            minLines = 2,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Auto-expand prompt for consistency")
+            Switch(checked = autoExpandPrompt, onCheckedChange = { autoExpandPrompt = it })
+        }
+
+        // Quality & Size selectors
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            listOf("low", "medium", "high").forEach { q ->
+                FilterChip(
+                    selected = quality == q,
+                    onClick = { quality = q },
+                    label = { Text(q.replaceFirstChar { it.uppercase() }) }
+                )
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            listOf("1024x1024", "1536x1024", "1024x1536").forEach { s ->
+                FilterChip(
+                    selected = size == s,
+                    onClick = { size = s },
+                    label = { Text(s) }
+                )
+            }
+        }
+
+        Button(
+            enabled = !isLoading,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = {
+                val base = sourceBitmap
+                if (apiKey.isBlank() || base == null || prompt.isBlank()) {
+                    status = "Provide API key, image, and prompt."
+                    return@Button
+                }
+                val finalPrompt = if (autoExpandPrompt) {
+                    "$prompt Keep subject identity, proportions, and key details faithful unless explicitly asked to change them."
+                } else {
+                    prompt.trim()
+                }
+                isLoading = true
+                status = "Running AI edit..."
+                scope.launch {
+                    try {
+                        resultBitmap = requestImageEdit(
+                            apiKey = apiKey.trim(),
+                            bitmap = base,
+                            prompt = finalPrompt,
+                            quality = quality,
+                            size = size
+                        )
+                        showBefore = false
+                        status = "Edit complete."
+                    } catch (e: Exception) {
+                        status = "Error: ${e.message}"
+                    } finally {
+                        isLoading = false
+                    }
+                }
+            }
+        ) {
+            if (isLoading) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+            } else {
+                Text("Apply AI Edit")
+            }
+        }
+
+        if (status.isNotEmpty()) {
+            Text(status, style = MaterialTheme.typography.bodyMedium)
+        }
+
+        val preview = if (showBefore) sourceBitmap else (resultBitmap ?: sourceBitmap)
+        preview?.let { bmp ->
+            if (resultBitmap != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = { showBefore = !showBefore },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (showBefore) "Show After" else "Show Before")
+                    }
+                    Button(
+                        onClick = {
+                            val saved = saveBitmapToGallery(context, resultBitmap!!, "eshu_edit_${System.currentTimeMillis()}")
+                            status = if (saved) "Saved to Pictures/EshuStudio." else "Failed to save image."
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Save PNG")
+                    }
+                }
+            }
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "Preview",
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp),
+                contentScale = ContentScale.Fit
+            )
+        }
+    }
+}
+
+private suspend fun requestImageEdit(
+    apiKey: String,
+    bitmap: Bitmap,
+    prompt: String,
+    quality: String,
+    size: String
+): Bitmap = withContext(Dispatchers.IO) {
+    val pngBytes = ByteArrayOutputStream().use { out ->
+        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+        out.toByteArray()
+    }
+
+    val client = OkHttpClient.Builder()
+        .connectTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    val body = MultipartBody.Builder()
+        .setType(MultipartBody.FORM)
+        .addFormDataPart("model", "gpt-image-1")
+        .addFormDataPart("prompt", prompt)
+        .addFormDataPart("quality", quality)
+        .addFormDataPart("size", size)
+        .addFormDataPart("image", "input.png", pngBytes.toRequestBody("image/png".toMediaType()))
+        .build()
+
+    val request = Request.Builder()
+        .url("https://api.openai.com/v1/images/edits")
+        .addHeader("Authorization", "Bearer $apiKey")
+        .post(body)
+        .build()
+
+    client.newCall(request).execute().use { resp ->
+        val raw = resp.body?.string().orEmpty()
+        if (!resp.isSuccessful) throw Exception("API ${resp.code}: $raw")
+        val b64 = JSONObject(raw).getJSONArray("data").getJSONObject(0).getString("b64_json")
+        val bytes = Base64.decode(b64, Base64.DEFAULT)
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            ?: throw Exception("Could not decode output image.")
+    }
+}
+
+private fun saveBitmapToGallery(context: Context, bitmap: Bitmap, displayName: String): Boolean {
+    val values = ContentValues().apply {
+        put(MediaStore.Images.Media.DISPLAY_NAME, "$displayName.png")
+        put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/EshuStudio")
+    }
+    val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+    context.contentResolver.openOutputStream(uri)?.use { out ->
+        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+        return true
+    }
+    return false
+}
